@@ -3,7 +3,7 @@ import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
 import { Blueprint } from '../../models/blueprint.model';
 import { buildPreviewHtml, buildSite, SiteFile, siteSlug } from '../../engine/site';
-import { readBlueprintFromPdf } from '../../engine/pdf-payload';
+import { formatChunkNumber, readBlueprintFromPdf } from '../../engine/pdf-payload';
 import { createZip } from '../../engine/zip';
 
 /**
@@ -37,6 +37,9 @@ import { createZip } from '../../engine/zip';
 
       @if (error()) {
         <p class="notice bad">{{ error() }}</p>
+      }
+      @if (loading()) {
+        <p class="notice">بقرا الملف… لحظة</p>
       }
       @if (notice()) {
         <p class="notice">{{ notice() }}</p>
@@ -247,6 +250,16 @@ export class GeneratorPageComponent {
       this.loading.set(true);
       try {
         const result = await readBlueprintFromPdf(pdfFile);
+        if (result.status === 'incomplete') {
+          const shown = result.missing.slice(0, 12).map(formatChunkNumber).join(', ');
+          const more = result.missing.length > 12 ? ` … (${result.missing.length} شريحة ناقصة)` : '';
+          this.error.set(`الملف ناقص شرائح (ناقص: ${shown}${more}) — ولّدي التقرير تاني من Blueprint.`);
+          return;
+        }
+        if (result.status === 'corrupt') {
+          this.error.set('الشرائح اتقرأت بس البيانات مش كاملة — ولّدي التقرير تاني من Blueprint.');
+          return;
+        }
         if (!result.blueprint) {
           this.error.set('الـ PDF ده مش فيه بيانات الأداة، ولّدي تقرير جديد من Blueprint وارفعيه.');
           return;

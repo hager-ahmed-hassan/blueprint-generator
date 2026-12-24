@@ -3,6 +3,7 @@ import { DomSanitizer, SafeResourceUrl } from '@angular/platform-browser';
 import { RouterLink } from '@angular/router';
 import { Blueprint } from '../../models/blueprint.model';
 import { buildPreviewHtml, buildSite, SiteFile, siteSlug } from '../../engine/site';
+import { readBlueprintFromPdf } from '../../engine/pdf-payload';
 import { createZip } from '../../engine/zip';
 
 /**
@@ -149,6 +150,7 @@ export class GeneratorPageComponent {
   readonly error = signal<string | null>(null);
   readonly notice = signal<string | null>(null);
   readonly dragging = signal(false);
+  readonly loading = signal(false);
 
   private readonly sanitizer = inject(DomSanitizer);
   private previewBlobUrl: string | null = null;
@@ -233,19 +235,28 @@ export class GeneratorPageComponent {
     this.error.set(null);
     this.notice.set(null);
 
-    const jsonFile = list.find(file => file.name.toLowerCase().endsWith('.json'));
     const pdfFile = list.find(file => file.name.toLowerCase().endsWith('.pdf'));
+    const jsonFile = list.find(file => file.name.toLowerCase().endsWith('.json'));
 
-    if (!jsonFile && !pdfFile) {
-      this.error.set('الملف لازم يكون JSON من Blueprint، أو PDF ومعه JSON.');
+    if (!pdfFile && !jsonFile) {
+      this.error.set('الملف لازم يكون تقرير PDF طالع من Blueprint، أو ملف JSON.');
       return;
     }
 
-    if (!jsonFile && pdfFile) {
-      this.error.set(
-        'الـ PDF لوحده مش فيه بيانات مقروءة (الـ PDF بيتعمل من طباعة المتصفح، مش بنقدر نضيف بيانات جواه). ' +
-          'نزّلي "بيانات JSON" من صفحة الـ blueprint وارفعيها — ولو حابة ارفعي الاتنين مع بعض.'
-      );
+    if (pdfFile) {
+      this.loading.set(true);
+      try {
+        const result = await readBlueprintFromPdf(pdfFile);
+        if (!result.blueprint) {
+          this.error.set('الـ PDF ده مش فيه بيانات الأداة، ولّدي تقرير جديد من Blueprint وارفعيه.');
+          return;
+        }
+        this.apply(result.blueprint as Blueprint, `اتقرأ من الـ PDF (${result.pages} صفحة، ${result.chunkCount} شريحة بيانات)`);
+      } catch {
+        this.error.set('مش قادر أقرا الـ PDF ده. جرّبي تقرير تاني طالع من Blueprint.');
+      } finally {
+        this.loading.set(false);
+      }
       return;
     }
 
@@ -253,19 +264,21 @@ export class GeneratorPageComponent {
       const text = await jsonFile!.text();
       const parsed = JSON.parse(text) as Blueprint | { blueprint: Blueprint };
       const document = 'blueprint' in parsed ? parsed.blueprint : (parsed as Blueprint);
-
       if (!document || !Array.isArray(document.entities) || document.entities.length === 0) {
         this.error.set('الملف ده مش blueprint كامل — مفيش entities جواه.');
         return;
       }
-
-      const files = buildSite(document);
-      this.blueprint.set(document);
-      this.files.set(files);
-      this.setPreview(files);
-      this.notice.set(`اتقرأ ${document.entities.length} entities و${document.summary.endpointCount} endpoints — والموقع جاهز للمعاينة والتنزيل.`);
+      this.apply(document, 'اتقرأ من ملف JSON');
     } catch {
       this.error.set('مش قادر أقرأ الملف. اتأكدي إنه JSON صالح طالع من Blueprint.');
     }
+  }
+
+  private apply(document: Blueprint, source: string): void {
+    const files = buildSite(document);
+    this.blueprint.set(document);
+    this.files.set(files);
+    this.setPreview(files);
+    this.notice.set(`${source} — ${document.entities.length} entities و${document.summary.endpointCount} endpoints.`);
   }
 }

@@ -30,7 +30,7 @@ import { createZip } from '../../engine/zip';
         <div class="drop-inner">
           <span class="drop-mark">⬆</span>
           <strong>اسحبي الملف هنا أو اختاري من الجهاز</strong>
-          <span class="muted">JSON من Blueprint · أو PDF + ملف الـ JSON اللي بينزل معاه</span>
+          <span class="muted">تقرير PDF طالع من Blueprint (أو ملف JSON لو عندك)</span>
           <button type="button" class="btn" (click)="fileInput.click()">اختيار ملف</button>
         </div>
       </section>
@@ -94,13 +94,13 @@ import { createZip } from '../../engine/zip';
         </section>
       } @else if (!error()) {
         <section class="card hint">
-          <h3>إزاي تطلعي الملفين من Blueprint؟</h3>
+          <h3>إزاي تطلعي التقرير من Blueprint؟</h3>
           <ol>
             <li>افتحي الـ blueprint اللي عايزة تحوّليها لموقع.</li>
-            <li>من زراير التصدير اختاري <b>بيانات JSON</b> — ده اللي الأداة بتقراه.</li>
-            <li>لو حابة تحتفظي بالـ PDF للعرض، نزّليه كمان؛ الأداة تقبل الاتنين مع بعض.</li>
+            <li>دوسي <b>تحميل PDF</b> — الملف ده فيه بيانات المشروع جواه (مخفية في التقرير).</li>
+            <li>ارفعي الـ PDF هنا، والأداة تقرا المشروع والـ modules والـ entities وحقولها والـ endpoints.</li>
           </ol>
-          <p class="muted">سبب وجود ملف JSON منفصل: الـ PDF بيتعمل من طباعة المتصفح، وChrome مش بيسمح لنا نضيف بيانات جواه.</p>
+          <p class="muted">لو التقرير قديم ومفيهوش البيانات، ولّدي تقرير جديد من Blueprint. ولو عندك ملف JSON من Blueprint، ينفع ترفعيه بدل الـ PDF.</p>
         </section>
       }
     </div>

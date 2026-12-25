@@ -9,9 +9,17 @@
  * القراءة مش معتمدة على ترتيب العناصر ولا على حدودها: بنجمع نص كل الصفحات
  * في سلسلة واحدة، وبنقطّعها على علامة BPGEN: نفسها. كده لو pdf.js دمج
  * السطور أو رتّبها غلط أو قسّم الشريحة على أكتر من عنصر، القراءة تفضل صح.
+ *
+ * كل فشل بيرجع بسبب واضح (status + detail) عشان يتشخّص من غير تخمين.
  */
 
-export type PdfPayloadStatus = 'ok' | 'none' | 'incomplete' | 'corrupt';
+export type PdfPayloadStatus =
+  | 'ok' // اتقرأ كله تمام
+  | 'none' // الملف مقروء لكن مفيهوش شرائح BPGEN
+  | 'incomplete' // فيه شرائح ناقصة
+  | 'corrupt' // الشرائح موجودة بس فك الضغط/الـ JSON فشل
+  | 'reader' // مكتبة قراءة الـ PDF نفسها مشتغلتش
+  | 'error'; // خطأ أثناء القراءة
 
 export interface PdfPayloadResult {
   blueprint: unknown | null;
@@ -20,8 +28,10 @@ export interface PdfPayloadResult {
   status: PdfPayloadStatus;
   /** أرقام الشرائح الناقصة (بالأرقام) لو الملف مش كامل. */
   missing: number[];
-  /** رسالة الخطأ لو الفك فشل. */
-  error?: string;
+  /** عدد عناصر النص اللي اتقرأت من الملف. */
+  textItems: number;
+  /** تفاصيل تقنية مختصرة للخطأ — بتتعرض في سطر صغير تحت الرسالة. */
+  detail?: string;
 }
 
 interface PdfTextItem {
@@ -42,23 +52,63 @@ interface PdfJsModule {
   getDocument(source: { data: Uint8Array }): { promise: Promise<PdfDocument> };
 }
 
+function describe(error: unknown): string {
+  if (error instanceof Error) {
+    return `${error.name}: ${error.message}`;
+  }
+
+  return String(error);
+}
+
 const MARKER = 'BPGEN:';
 const TOTAL_MARKER = 'BPGEN:TOTAL:';
 
-let pdfjsPromise: Promise<PdfJsModule> | null = null;
+interface Reader {
+  module: PdfJsModule;
+  name: string;
+}
 
-/** pdf.js بيتحمّل من ملفات ستاتيك في /pdfjs — مش جزء من الباندل. */
-function loadPdfJs(): Promise<PdfJsModule> {
-  if (!pdfjsPromise) {
-    const base = document.baseURI.replace(/[^/]*$/, '');
-    const moduleUrl = base + 'pdfjs/pdf.min.mjs';
-    pdfjsPromise = import(/* @vite-ignore */ moduleUrl).then((module: PdfJsModule) => {
-      module.GlobalWorkerOptions.workerSrc = base + 'pdfjs/pdf.worker.min.mjs';
-      return module;
+const CANDIDATES = [
+  { module: 'pdfjs/pdf.min.mjs', worker: 'pdfjs/pdf.worker.min.mjs', name: 'pdf.js' },
+  { module: 'pdfjs/pdf.legacy.min.mjs', worker: 'pdfjs/pdf.worker.legacy.min.mjs', name: 'pdf.js legacy' }
+];
+
+let readersPromise: Promise<{ readers: Reader[]; failures: string[] }> | null = null;
+
+/**
+ * pdf.js بيتحمّل من ملفات ستاتيك في /pdfjs — مش جزء من الباندل.
+ * بنحمّل النسخة العادية والنسخة legacy مع بعض: لو المتصفح مش قادر يشغّل
+ * النسخة العادية (متصفح/WebView قديم ناقص features حديثة) بنقرا بالـ legacy.
+ */
+function loadReaders(): Promise<{ readers: Reader[]; failures: string[] }> {
+  if (!readersPromise) {
+    readersPromise = (async () => {
+      const base = document.baseURI.replace(/[^/]*$/, '');
+      const readers: Reader[] = [];
+      const failures: string[] = [];
+
+      for (const candidate of CANDIDATES) {
+        try {
+          const module = (await import(/* @vite-ignore */ base + candidate.module)) as PdfJsModule;
+          module.GlobalWorkerOptions.workerSrc = base + candidate.worker;
+          readers.push({ module, name: candidate.name });
+        } catch (error) {
+          failures.push(`${candidate.name}: ${describe(error)}`);
+        }
+      }
+
+      return { readers, failures };
+    })();
+
+    // لو مفيش ولا قارئ اتحمّل، منخزّنش الفشل للأبد — المحاولة الجاية تعيد من الأول.
+    readersPromise.then(result => {
+      if (result.readers.length === 0) {
+        readersPromise = null;
+      }
     });
   }
 
-  return pdfjsPromise;
+  return readersPromise;
 }
 
 /**
@@ -128,24 +178,66 @@ async function gunzip(base64: string): Promise<string> {
 }
 
 export async function readBlueprintFromPdf(file: File): Promise<PdfPayloadResult> {
-  const pdfjs = await loadPdfJs();
-  const data = new Uint8Array(await file.arrayBuffer());
-  const document = await pdfjs.getDocument({ data }).promise;
+  const empty = (status: PdfPayloadStatus, detail?: string): PdfPayloadResult => ({
+    blueprint: null,
+    chunkCount: 0,
+    pages: 0,
+    status,
+    missing: [],
+    textItems: 0,
+    detail
+  });
 
-  let fullText = '';
-  for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
-    const page = await document.getPage(pageNumber);
-    const content = await page.getTextContent();
-    for (const item of content.items) {
-      if (item.str) {
-        fullText += item.str;
+  const { readers, failures } = await loadReaders();
+  if (readers.length === 0) {
+    return empty('reader', failures.join(' | '));
+  }
+
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  const openErrors: string[] = [];
+  let document: PdfDocument | null = null;
+
+  // بنجرب كل قارئ، ولكل قارئ محاولتين: العادي، وبعدها نسخة بتطفي eval
+  // (بعض المتصفحات/الـ WebView بتمنعه). أول واحد بينجح هو اللي بنكمل بيه.
+  for (const reader of readers) {
+    for (const options of [{ data: bytes }, { data: bytes, isEvalSupported: false, useSystemFonts: true }]) {
+      try {
+        document = await reader.module.getDocument(options).promise;
+        break;
+      } catch (error) {
+        openErrors.push(`${reader.name}: ${describe(error)}`);
       }
     }
+
+    if (document) {
+      break;
+    }
+  }
+
+  if (!document) {
+    return empty('error', `فتح الملف: ${openErrors[0]}${openErrors.length > 1 ? ` (${openErrors.length} محاولات)` : ''}`);
+  }
+
+  let fullText = '';
+  let textItems = 0;
+  try {
+    for (let pageNumber = 1; pageNumber <= document.numPages; pageNumber++) {
+      const page = await document.getPage(pageNumber);
+      const content = await page.getTextContent();
+      for (const item of content.items) {
+        if (item.str) {
+          fullText += item.str;
+          textItems++;
+        }
+      }
+    }
+  } catch (error) {
+    return { ...empty('error', `قراءة النص: ${describe(error)}`), pages: document.numPages, textItems };
   }
 
   const chunks = parseChunks(fullText);
   if (chunks.size === 0) {
-    return { blueprint: null, chunkCount: 0, pages: document.numPages, status: 'none', missing: [] };
+    return { ...empty('none'), pages: document.numPages, textItems };
   }
 
   const total = parseTotal(fullText);
@@ -156,7 +248,8 @@ export async function readBlueprintFromPdf(file: File): Promise<PdfPayloadResult
       chunkCount: chunks.size,
       pages: document.numPages,
       status: 'incomplete',
-      missing
+      missing,
+      textItems
     };
   }
 
@@ -173,11 +266,19 @@ export async function readBlueprintFromPdf(file: File): Promise<PdfPayloadResult
         pages: document.numPages,
         status: 'corrupt',
         missing: [],
-        error: 'البيانات مفكوكة بس مفيهاش entities'
+        textItems,
+        detail: 'البيانات مفكوكة بس مفيهاش entities'
       };
     }
 
-    return { blueprint, chunkCount: chunks.size, pages: document.numPages, status: 'ok', missing: [] };
+    return {
+      blueprint,
+      chunkCount: chunks.size,
+      pages: document.numPages,
+      status: 'ok',
+      missing: [],
+      textItems
+    };
   } catch (error) {
     return {
       blueprint: null,
@@ -185,7 +286,8 @@ export async function readBlueprintFromPdf(file: File): Promise<PdfPayloadResult
       pages: document.numPages,
       status: 'corrupt',
       missing: [],
-      error: error instanceof Error ? error.message : String(error)
+      textItems,
+      detail: describe(error)
     };
   }
 }

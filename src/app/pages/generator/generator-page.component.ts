@@ -38,6 +38,9 @@ import { createZip } from '../../engine/zip';
       @if (error()) {
         <p class="notice bad">{{ error() }}</p>
       }
+      @if (detail()) {
+        <p class="err-detail">{{ detail() }}</p>
+      }
       @if (loading()) {
         <p class="notice">بقرا الملف… لحظة</p>
       }
@@ -143,6 +146,7 @@ import { createZip } from '../../engine/zip';
     .preview-frame { width: 100%; height: 620px; border: 1px solid var(--border); border-radius: 12px; background: #f5f7fb; }
     .hint ol { margin: 8px 0; padding-inline-start: 20px; font-size: 13px; }
     .hint li { margin-bottom: 4px; }
+    .err-detail { font-size: 11.5px; line-height: 1.6; color: #b42318; background: #fff5f4; border: 1px dashed #f3c6c1; border-radius: 8px; padding: 6px 10px; margin: -4px 0 10px; direction: ltr; text-align: left; word-break: break-word; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
     @media (max-width: 780px) { .cols { grid-template-columns: 1fr; } .preview-frame { height: 480px; } }
   `]
 })
@@ -151,6 +155,7 @@ export class GeneratorPageComponent {
   readonly files = signal<SiteFile[]>([]);
   readonly previewUrl = signal<SafeResourceUrl | null>(null);
   readonly error = signal<string | null>(null);
+  readonly detail = signal<string | null>(null);
   readonly notice = signal<string | null>(null);
   readonly dragging = signal(false);
   readonly loading = signal(false);
@@ -236,6 +241,7 @@ export class GeneratorPageComponent {
 
   private async handleFiles(list: File[]): Promise<void> {
     this.error.set(null);
+    this.detail.set(null);
     this.notice.set(null);
 
     const pdfFile = list.find(file => file.name.toLowerCase().endsWith('.pdf'));
@@ -258,15 +264,29 @@ export class GeneratorPageComponent {
         }
         if (result.status === 'corrupt') {
           this.error.set('الشرائح اتقرأت بس البيانات مش كاملة — ولّدي التقرير تاني من Blueprint.');
+          this.detail.set(result.detail ?? null);
           return;
         }
-        if (!result.blueprint) {
-          this.error.set('الـ PDF ده مش فيه بيانات الأداة، ولّدي تقرير جديد من Blueprint وارفعيه.');
+        if (result.status === 'reader') {
+          this.error.set('مش قادر أحمّل قارئ الـ PDF في المتصفح ده. جرّبي تفتحي اللينك في كروم أو تحدّثيه وجرّبي تاني.');
+          this.detail.set(result.detail ?? null);
+          return;
+        }
+        if (result.status === 'error') {
+          this.error.set('مش قادر أقرا الـ PDF ده. جرّبي تقرير تاني طالع من Blueprint.');
+          this.detail.set(result.detail ?? null);
+          return;
+        }
+        if (result.status === 'none' || !result.blueprint) {
+          this.error.set(
+            `الملف مقروء بس مفيهوش بيانات (صفحات: ${result.pages}، عدد النصوص: ${result.textItems}). ولّدي تقرير جديد من Blueprint.`
+          );
           return;
         }
         this.apply(result.blueprint as Blueprint, `اتقرأ من الـ PDF (${result.pages} صفحة، ${result.chunkCount} شريحة بيانات)`);
-      } catch {
+      } catch (failure) {
         this.error.set('مش قادر أقرا الـ PDF ده. جرّبي تقرير تاني طالع من Blueprint.');
+        this.detail.set(failure instanceof Error ? `${failure.name}: ${failure.message}` : String(failure));
       } finally {
         this.loading.set(false);
       }
